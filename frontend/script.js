@@ -1,6 +1,7 @@
 const STORAGE_KEY = "caremate-reminders-v1";
 const TRIGGERED_STORAGE_KEY = "caremate-triggered-reminders-v1";
 const NOTIFICATIONS_ENABLED_KEY = "caremate-notifications-enabled-v1";
+const API_BASE_URL = "http://localhost:8000";
 const REMINDER_CHECK_INTERVAL_MS = 2000;
 const speechRecognitionSupported = "SpeechRecognition" in window || "webkitSpeechRecognition" in window;
 
@@ -68,7 +69,7 @@ const translations = {
         voiceNeedTask: "What would you like me to remind you about?",
         voiceNeedDate: "What day should I set it for? You can say today or tomorrow.",
         voiceNeedTime: "What time should I set it for? Please say an hour, such as 8 AM.",
-        voiceNeedPeriod: "Did you mean 8 AM or 8 PM?",
+        voiceNeedPeriod: "Did you mean {hour} AM or {hour} PM?",
         voicePastTime: "That time has already passed today. Which day should I set the reminder for?",
         voiceSaved: "Your reminder for {task} is set for {date}.",
         voiceAnswerHint: "Tap the microphone and answer the question.",
@@ -147,7 +148,7 @@ const translations = {
         voiceNeedTask: "எதை நினைவூட்ட வேண்டும்?",
         voiceNeedDate: "எந்த நாளுக்கு அமைக்க வேண்டும்? இன்று அல்லது நாளை என்று சொல்லலாம்.",
         voiceNeedTime: "எந்த நேரத்திற்கு அமைக்க வேண்டும்? காலை 8 மணி போன்ற நேரத்தைச் சொல்லுங்கள்.",
-        voiceNeedPeriod: "காலை 8 மணியா அல்லது இரவு 8 மணியா?",
+        voiceNeedPeriod: "காலை {hour} மணியா அல்லது இரவு {hour} மணியா?", 
         voicePastTime: "இன்றைய அந்த நேரம் கடந்துவிட்டது. எந்த நாளுக்கு நினைவூட்டலை அமைக்க வேண்டும்?",
         voiceSaved: "{task} நினைவூட்டல் {date} அமைக்கப்பட்டது.",
         voiceAnswerHint: "ஒலிவாங்கியைத் தொட்டு கேள்விக்குப் பதிலளிக்கவும்.",
@@ -323,6 +324,64 @@ function persistReminders() {
     }
 }
 
+function formatApiDateTime(date) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    const hours = String(date.getHours()).padStart(2, "0");
+    const minutes = String(date.getMinutes()).padStart(2, "0");
+    const seconds = String(date.getSeconds()).padStart(2, "0");
+
+    return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}`;
+}
+
+function mapApiReminder(reminder) {
+    return {
+        id: String(reminder.id),
+        text: reminder.title,
+        dueAt: reminder.due_at,
+        completed: reminder.is_completed
+    };
+}
+
+async function apiRequest(endpoint, options = {}) {
+    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+        ...options,
+        headers: {
+            "Content-Type": "application/json",
+            ...options.headers
+        }
+    });
+
+    if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || `API error: ${response.status}`);
+    }
+
+    if (response.status === 204) {
+        return null;
+    }
+
+    return response.json();
+}
+
+async function loadRemindersFromApi() {
+    try {
+        const data = await apiRequest("/api/reminders");
+        reminders = data.map(mapApiReminder);
+
+        renderReminders();
+        checkDueReminders();
+    } catch (error) {
+        console.error("Failed to load reminders:", error);
+        showNotice(
+            "Could not load reminders from the server. Please check that the backend is running.",
+            true
+        );
+    }
+}
+
+
 function loadTriggeredReminderIds() {
     try {
         const storedIds = window.localStorage.getItem(TRIGGERED_STORAGE_KEY);
@@ -437,6 +496,13 @@ function speak(text) {
     utterance.lang = language === "ta" ? "ta-IN" : "en-IN";
     utterance.rate = 1;
     utterance.onerror = () => showNotice(message("speechPlaybackFailed"), true);
+    console.log(
+    "Available voices:",
+    window.speechSynthesis.getVoices().map(voice => ({
+        name: voice.name,
+        lang: voice.lang
+    }))
+);
     window.speechSynthesis.speak(utterance);
 }
 
@@ -712,31 +778,74 @@ function beginEditing(id) {
     showNotice(message("editingReminder"));
 }
 
-function deleteReminder(id) {
-    reminders = reminders.filter((reminder) => reminder.id !== id);
-    if (editingId === id) {
-        resetForm();
-    } else {
-        renderReminders();
-    }
-    if (persistReminders()) {
+
+async function deleteReminder(id) {
+    try {
+        await apiRequest(`/api/reminders/${id}`, {
+            method: "DELETE"
+        });
+
+        reminders = reminders.filter((reminder) => reminder.id !== id);
+
+        if (editingId === id) {
+            resetForm();
+        } else {
+            renderReminders();
+        }
+
         showNotice(message("deleted"));
         speak(message("deleted"));
+
+    } catch (error) {
+        console.error("Failed to delete reminder:", error);
+        showNotice("Could not delete reminder. Please check your backend connection.", true);
     }
 }
 
-function toggleCompleted(id) {
+
+async function toggleCompleted(id) {
     const reminder = reminders.find((item) => item.id === id);
+
     if (!reminder) {
         return;
     }
 
-    reminder.completed = !reminder.completed;
-    renderReminders();
-    if (persistReminders()) {
-        const confirmation = message(reminder.completed ? "completed" : "reopened");
+    const newCompletedStatus = !reminder.completed;
+
+    try {
+        let response;
+
+        if (newCompletedStatus) {
+            response = await apiRequest(`/api/reminders/${id}/complete`, {
+                method: "PATCH"
+            });
+        } else {
+            response = await apiRequest(`/api/reminders/${id}`, {
+                method: "PUT",
+                body: JSON.stringify({
+                    is_completed: false
+                })
+            });
+        }
+
+        const updatedReminder = mapApiReminder(response);
+
+        reminders = reminders.map((item) =>
+            item.id === id ? updatedReminder : item
+        );
+
+        renderReminders();
+
+        const confirmation = message(
+            updatedReminder.completed ? "completed" : "reopened"
+        );
+
         showNotice(confirmation);
         speak(confirmation);
+
+    } catch (error) {
+        console.error("Failed to update reminder:", error);
+        showNotice("Could not update reminder. Please check your backend connection.", true);
     }
 }
 
@@ -747,8 +856,10 @@ function createReminderId() {
     return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-function saveReminder(event) {
+
+async function saveReminder(event) {
     event.preventDefault();
+
     const text = elements.reminderInput.value.trim();
     const selectedDate = elements.reminderDate.value;
     const selectedTime = elements.reminderTime.value;
@@ -763,9 +874,11 @@ function saveReminder(event) {
     const dueDate = new Date(`${selectedDate}T${selectedTime}`);
     const existingReminder = reminders.find((item) => item.id === editingId);
     const existingDueDate = existingReminder ? new Date(existingReminder.dueAt) : null;
+
     const keepingExistingTime = existingDueDate &&
         selectedDate === localDateTimeValue(existingDueDate).slice(0, 10) &&
         selectedTime === `${String(existingDueDate.getHours()).padStart(2, "0")}:${String(existingDueDate.getMinutes()).padStart(2, "0")}`;
+
     if (
         !selectedDate ||
         !selectedTime ||
@@ -777,37 +890,58 @@ function saveReminder(event) {
         return;
     }
 
-    if (editingId) {
-        const reminder = reminders.find((item) => item.id === editingId);
-        if (!reminder) {
-            resetForm();
-            return;
+    const isEditing = Boolean(editingId);
+
+    try {
+        const payload = {
+            title: text,
+            due_at: formatApiDateTime(dueDate),
+            language: language
+        };
+
+        let savedReminder;
+
+        if (isEditing) {
+            if (!existingReminder) {
+                resetForm();
+                return;
+            }
+
+            const response = await apiRequest(`/api/reminders/${editingId}`, {
+                method: "PUT",
+                body: JSON.stringify(payload)
+            });
+
+            savedReminder = mapApiReminder(response);
+
+            reminders = reminders.map((item) =>
+                item.id === savedReminder.id ? savedReminder : item
+            );
+        } else {
+            const response = await apiRequest("/api/reminders", {
+                method: "POST",
+                body: JSON.stringify(payload)
+            });
+
+            savedReminder = mapApiReminder(response);
+            reminders.push(savedReminder);
         }
-        reminder.text = text;
-        reminder.dueAt = dueDate.toISOString();
+
         voiceSaveConfirmation = null;
         voiceReminderDraft = null;
         resetForm();
-        if (persistReminders()) {
-            showNotice(message("updated"));
-            speak(message("updated"));
-        }
-        return;
-    }
+        renderReminders();
 
-    reminders.push({
-        id: createReminderId(),
-        text,
-        dueAt: dueDate.toISOString(),
-        completed: false
-    });
-    voiceSaveConfirmation = null;
-    voiceReminderDraft = null;
-    resetForm();
-    if (persistReminders()) {
-        const confirmation = voiceConfirmation || message("saved");
+        const confirmation = isEditing
+            ? message("updated")
+            : voiceConfirmation || message("saved");
+
         showNotice(confirmation);
         speak(confirmation);
+
+    } catch (error) {
+        console.error("Failed to save reminder:", error);
+        showNotice("Could not save reminder. Please check your backend connection.", true);
     }
 }
 
@@ -1152,8 +1286,8 @@ function handleVoiceTranscript(transcript) {
     if (draft.waitingForAmPm) {
         const answerPeriod = parseAmPmAnswer(transcript, draft.ambiguousHour);
         if (!answerPeriod) {
-            elements.voiceHint.textContent = `${message("voiceAnswerHint")} ${message("voiceNeedPeriod")}`;
-            speak(message("voiceNeedPeriod"));
+           elements.voiceHint.textContent = `${message("voiceAnswerHint")} ${message("voiceNeedPeriod", { hour: draft.ambiguousHour })}`;
+            speak(message("voiceNeedPeriod", { hour: draft.ambiguousHour }));
             return;
         }
 
@@ -1387,11 +1521,12 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", checkDueReminders);
 
-reminders = getStoredReminders();
+reminders = [];
 triggeredReminderIds = loadTriggeredReminderIds();
 notificationsEnabled = loadNotificationPreference();
 setupSpeechRecognition();
 refreshDateMinimum();
 updateLanguage();
+loadRemindersFromApi();
 checkDueReminders();
 window.setInterval(checkDueReminders, REMINDER_CHECK_INTERVAL_MS);
